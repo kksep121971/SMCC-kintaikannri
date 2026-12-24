@@ -1,9 +1,14 @@
 import calendar
 from datetime import datetime, timedelta
+import logging
 import pandas as pd
 import pytz
 import streamlit as st
 from streamlit_geolocation import streamlit_geolocation
+
+import punch_store
+
+logger = logging.getLogger(__name__)
 
 # 🚀 画面設定
 st.set_page_config(
@@ -55,7 +60,39 @@ tab1, tab2 = st.tabs(['📍 今日の打刻 (GPS)', '📊 月労シミュレー�
 # ==========================================
 # TAB 1: GPS打刻機能
 # ==========================================
+DUPLICATE_SECONDS = 60
+
+
+def record_punch(kind, lat, lon, map_url):
+  """打刻を保存し、保存できたときだけ True を返す。"""
+  punched_at = datetime.now(jst)
+  # 連打で処理が中断されても保存済みと分かるよう、保存の直後に
+  # Streamlit の機能を挟まず、この辞書へ直接書き込む。
+  last_saved = st.session_state.setdefault('last_saved', {})
+  last_at = last_saved.get(kind)
+  if last_at and (punched_at - last_at).total_seconds() < DUPLICATE_SECONDS:
+    st.info(f"【{kind}】は {last_at.strftime('%H:%M:%S')} に保存済みです。")
+    return False
+
+  try:
+    punch_store.save_punch(kind, punched_at, lat, lon, map_url)
+    last_saved[kind] = punched_at
+  except Exception:
+    logger.exception('打刻の保存に失敗')
+    st.error(
+        '🚫 打刻の保存を確認できませんでした。'
+        'スプレッドシートを確認してから、もう一度打刻してください。'
+    )
+    return False
+  finally:
+    punch_store.load_punches.clear()
+
+  st.success(f"✅ 【{kind}】{punched_at.strftime('%m/%d %H:%M:%S')} を保存しました")
+  return True
+
+
 with tab1:
+  storage_ready = punch_store.is_configured()
   st.subheader('📍 現場出退勤記録')
   st.info(
       '「Get Location」を押して位置情報を許可した後、打刻してください。'
@@ -72,35 +109,44 @@ with tab1:
     st.success('✅ 現在地を確認しました')
     st.markdown(f'🔗 [地図で場所を確認する]({map_url})')
 
+    if not storage_ready:
+      st.error(
+          '🚫 保存先のスプレッドシートが未設定のため、打刻できません。'
+          'README の「打刻の保存先を設定する」を見て設定してください。'
+      )
+
     col1, col2 = st.columns(2)
     with col1:
-      if st.button('🏁 出勤打刻', use_container_width=True, type='primary'):
-        st.balloons()
-        st.session_state.last_log = (
-            f"【出勤】{now.strftime('%m/%d %H:%M')} 📍 記録完了"
-        )
+      if st.button(
+          '🏁 出勤打刻',
+          use_container_width=True,
+          type='primary',
+          disabled=not storage_ready,
+      ):
+        if record_punch('出勤', lat, lon, map_url):
+          st.balloons()
     with col2:
-      if st.button('🏃 退勤打刻', use_container_width=True):
-        st.snow()
-        st.session_state.last_log = (
-            f"【退勤】{now.strftime('%m/%d %H:%M')} 📍 記録完了"
-        )
-
-    if 'last_log' in st.session_state:
-      st.write('---')
-      st.info(f'最新の記録: {st.session_state.last_log}')
-      # 保存イメージ
-      log_df = pd.DataFrame([{
-          '時刻': now.strftime('%Y-%m-%d %H:%M:%S'),
-          '場所(緯度/経度)': f'{lat:.4f}, {lon:.4f}',
-          '地図URL': map_url,
-      }])
-      st.caption(
-          '※ここに表示されているデータがスプレッドシートに保存されるイメージです。'
-      )
-      st.table(log_df)
+      if st.button(
+          '🏃 退勤打刻', use_container_width=True, disabled=not storage_ready
+      ):
+        if record_punch('退勤', lat, lon, map_url):
+          st.snow()
   else:
     st.warning('📡 位置情報を取得してください。')
+
+  if storage_ready:
+    st.write('---')
+    st.caption('🗒 今日の打刻（スプレッドシートに保存済み）')
+    try:
+      today_punches = punch_store.load_punches(now.strftime('%Y-%m-%d'))
+    except Exception:
+      logger.exception('打刻の読み込みに失敗')
+      st.warning('⚠️ 保存済みの打刻を読み込めませんでした。')
+    else:
+      if today_punches:
+        st.table(pd.DataFrame(today_punches))
+      else:
+        st.caption('まだ打刻がありません。')
 
 # ==========================================
 # TAB 2: 172hシミュレーション機能
